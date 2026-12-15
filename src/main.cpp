@@ -4,9 +4,15 @@
 // ImGui is a C++ library, so this entry point is compiled as C++.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <string>
 #include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <functional>
+#endif
 
 #include "imgui.h"
 #include "implot.h"
@@ -45,33 +51,37 @@ struct Inputs {
 
 static const char *kInputsFile = "inputs.txt";
 
-static void save_inputs(const Inputs &in)
+static std::string serialize_inputs(const Inputs &in)
 {
-    FILE *f = fopen(kInputsFile, "w");
-    if (!f) return;
-    fprintf(f, "total_amount %f\n", in.total_amount);
-    fprintf(f, "interest %f\n",     in.interest);
-    fprintf(f, "years %d\n",        in.years);
-    fprintf(f, "rem_years %d\n",    in.rem_years);
-    fprintf(f, "rem_months %d\n",   in.rem_months);
-    fprintf(f, "inv_value %f\n",    in.inv_value);
-    fprintf(f, "inv_monthly %f\n",  in.inv_monthly);
-    fprintf(f, "inv_growth %f\n",   in.inv_growth);
-    fprintf(f, "calc_dividend %d\n", in.calc_dividend ? 1 : 0);
-    fprintf(f, "div_yield %f\n",    in.div_yield);
-    fprintf(f, "house_value %f\n",  in.house_value);
-    fprintf(f, "house_growth %f\n", in.house_growth);
-    fprintf(f, "years_to_plot %d\n", in.years_to_plot);
-    fclose(f);
+    char buf[1024];
+    snprintf(buf, sizeof buf,
+             "total_amount %f\n"
+             "interest %f\n"
+             "years %d\n"
+             "rem_years %d\n"
+             "rem_months %d\n"
+             "inv_value %f\n"
+             "inv_monthly %f\n"
+             "inv_growth %f\n"
+             "calc_dividend %d\n"
+             "div_yield %f\n"
+             "house_value %f\n"
+             "house_growth %f\n"
+             "years_to_plot %d\n",
+             in.total_amount, in.interest, in.years, in.rem_years,
+             in.rem_months, in.inv_value, in.inv_monthly, in.inv_growth,
+             in.calc_dividend ? 1 : 0, in.div_yield, in.house_value,
+             in.house_growth, in.years_to_plot);
+    return buf;
 }
 
-static void load_inputs(Inputs &in)
+static void parse_inputs(Inputs &in, const char *s)
 {
-    FILE *f = fopen(kInputsFile, "r");
-    if (!f) return;
     char key[64];
     double val;
-    while (fscanf(f, "%63s %lf", key, &val) == 2) {
+    int used;
+    while (sscanf(s, "%63s %lf%n", key, &val, &used) == 2) {
+        s += used;
         if      (!strcmp(key, "total_amount"))  in.total_amount  = (float)val;
         else if (!strcmp(key, "interest"))      in.interest      = (float)val;
         else if (!strcmp(key, "years"))         in.years         = (int)val;
@@ -86,7 +96,54 @@ static void load_inputs(Inputs &in)
         else if (!strcmp(key, "house_growth"))  in.house_growth  = (float)val;
         else if (!strcmp(key, "years_to_plot")) in.years_to_plot = (int)val;
     }
+}
+
+#ifdef __EMSCRIPTEN__
+// The browser has no persistent file system, so inputs live in localStorage.
+EM_JS_DEPS(retiring_storage, "$stringToNewUTF8");
+
+EM_JS(void, js_store_inputs, (const char *s), {
+    try { localStorage.setItem('retiring_inputs', UTF8ToString(s)); } catch (e) {}
+});
+
+EM_JS(char *, js_load_inputs, (), {
+    var s = null;
+    try { s = localStorage.getItem('retiring_inputs'); } catch (e) {}
+    return s === null ? 0 : stringToNewUTF8(s);
+});
+#endif
+
+static void save_inputs(const Inputs &in)
+{
+    std::string s = serialize_inputs(in);
+#ifdef __EMSCRIPTEN__
+    js_store_inputs(s.c_str());
+#else
+    FILE *f = fopen(kInputsFile, "w");
+    if (!f) return;
+    fputs(s.c_str(), f);
     fclose(f);
+#endif
+}
+
+static void load_inputs(Inputs &in)
+{
+#ifdef __EMSCRIPTEN__
+    char *s = js_load_inputs();
+    if (!s) return;
+    parse_inputs(in, s);
+    free(s);
+#else
+    FILE *f = fopen(kInputsFile, "r");
+    if (!f) return;
+    std::string s;
+    char buf[256];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        s.append(buf, n);
+    fclose(f);
+    parse_inputs(in, s.c_str());
+#endif
 }
 
 int main(int, char **)
@@ -95,9 +152,17 @@ int main(int, char **)
     if (!glfwInit())
         return 1;
 
+#ifdef __EMSCRIPTEN__
+    // WebGL 1 / GLES 2, which ImGui's OpenGL3 backend selects on Emscripten.
+    const char *glsl_version = "#version 100";
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_ES_API);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
+#else
     const char *glsl_version = "#version 130";
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
+#endif
 
     GLFWwindow *window = glfwCreateWindow(1600, 720,
                                           "Retiring - Mortgage Amortization",
@@ -107,7 +172,9 @@ int main(int, char **)
         return 1;
     }
     glfwMakeContextCurrent(window);
+#ifndef __EMSCRIPTEN__
     glfwSwapInterval(1); // vsync
+#endif
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -115,6 +182,9 @@ int main(int, char **)
     ImGui::StyleColorsDark();
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
+#ifdef __EMSCRIPTEN__
+    ImGui_ImplGlfw_InstallEmscriptenCallbacks(window, "#canvas");
+#endif
     ImGui_ImplOpenGL3_Init(glsl_version);
 
     // ---- Inputs -------------------------------------------------------------
@@ -295,16 +365,38 @@ int main(int, char **)
     sanitize();
     recompute();
 
-    while (!glfwWindowShouldClose(window)) {
+    // Input group widths from the previous frame, used to wrap groups that won't fit.
+    float group_w[6] = {};
+    auto begin_group = [&](int i) {
+        if (i > 0) {
+            const ImGuiStyle &st = ImGui::GetStyle();
+            float right_edge = ImGui::GetWindowPos().x + ImGui::GetWindowWidth()
+                               - st.WindowPadding.x;
+            if (ImGui::GetItemRectMax().x + 20.0f + group_w[i] <= right_edge)
+                ImGui::SameLine(0.0f, 20.0f);
+            else
+                ImGui::Spacing();
+        }
+        ImGui::BeginGroup();
+    };
+    auto end_group = [&](int i) {
+        ImGui::EndGroup();
+        group_w[i] = ImGui::GetItemRectSize().x;
+    };
+
+    auto frame = [&]() {
         glfwPollEvents();
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
+#ifndef __EMSCRIPTEN__
+        // Browsers reserve these shortcuts (Ctrl+W closes the tab).
         if (ImGui::GetIO().KeyCtrl &&
             (ImGui::IsKeyPressed(ImGuiKey_Q) || ImGui::IsKeyPressed(ImGuiKey_W)))
             glfwSetWindowShouldClose(window, GLFW_TRUE);
+#endif
 
         const ImGuiViewport *vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
@@ -326,24 +418,22 @@ int main(int, char **)
         if (ImGui::CollapsingHeader("Inputs", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::PushItemWidth(120.0f);
 
-        ImGui::BeginGroup();
+        begin_group(0);
         ImGui::Text("Mortgage");
         ImGui::Separator();
         dirty |= ImGui::InputFloat("Total mortgage amount", &total_amount, 1000.0f, 10000.0f, "%.2f");
         dirty |= ImGui::InputFloat("Interest rate (%/yr)",  &interest, 0.1f, 1.0f, "%.3f");
         dirty |= ImGui::InputInt  ("Duration (years)",      &years);
-        ImGui::EndGroup();
+        end_group(0);
 
-        ImGui::SameLine(0.0f, 20.0f);
-        ImGui::BeginGroup();
+        begin_group(1);
         ImGui::Text("Remaining duration");
         ImGui::Separator();
         dirty |= ImGui::InputInt("Years##rem",  &rem_years);
         dirty |= ImGui::InputInt("Months##rem", &rem_months);
-        ImGui::EndGroup();
+        end_group(1);
 
-        ImGui::SameLine(0.0f, 20.0f);
-        ImGui::BeginGroup();
+        begin_group(2);
         ImGui::Text("Investment");
         ImGui::Separator();
         dirty |= ImGui::InputFloat("Current value",       &inv_value, 1000.0f, 10000.0f, "%.2f");
@@ -352,18 +442,16 @@ int main(int, char **)
         dirty |= ImGui::Checkbox("Calculate dividend", &in.calc_dividend);
         if (in.calc_dividend)
             dirty |= ImGui::InputFloat("Dividend yield (%/yr)", &in.div_yield, 0.1f, 1.0f, "%.2f");
-        ImGui::EndGroup();
+        end_group(2);
 
-        ImGui::SameLine(0.0f, 20.0f);
-        ImGui::BeginGroup();
+        begin_group(3);
         ImGui::Text("House");
         ImGui::Separator();
         dirty |= ImGui::InputFloat("Current house value",      &house_value, 1000.0f, 10000.0f, "%.2f");
         dirty |= ImGui::InputFloat("Yearly appreciation (%)",  &house_growth, 0.1f, 1.0f, "%.2f");
-        ImGui::EndGroup();
+        end_group(3);
 
-        ImGui::SameLine(0.0f, 20.0f);
-        ImGui::BeginGroup();
+        begin_group(4);
         ImGui::Text("Summary");
         ImGui::Separator();
         ImGui::Text("Monthly payment: %.2f", payment);
@@ -371,10 +459,9 @@ int main(int, char **)
         ImGui::Text("Total still to pay: %.2f", payment * rem_total_months);
         ImGui::Text("Remaining interest: %.2f",
                     payment * rem_total_months - remaining);
-        ImGui::EndGroup();
+        end_group(4);
 
-        ImGui::SameLine(0.0f, 20.0f);
-        ImGui::BeginGroup();
+        begin_group(5);
         ImGui::Text("Plot");
         ImGui::Separator();
         dirty |= ImGui::InputInt("Years to plot", &years_to_plot);
@@ -385,7 +472,7 @@ int main(int, char **)
             dirty = true;
         }
         dirty |= ImGui::Checkbox("Estimate Box 3", &estimate_box3);
-        ImGui::EndGroup();
+        end_group(5);
 
         ImGui::PopItemWidth();
         }
@@ -611,7 +698,17 @@ int main(int, char **)
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         glfwSwapBuffers(window);
-    }
+    };
+
+#ifdef __EMSCRIPTEN__
+    // With simulate_infinite_loop=true main() never returns, so captured locals stay valid.
+    static std::function<void()> s_frame;
+    s_frame = frame;
+    emscripten_set_main_loop([] { s_frame(); }, 0, true);
+#else
+    while (!glfwWindowShouldClose(window))
+        frame();
+#endif
 
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();

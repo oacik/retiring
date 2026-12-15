@@ -43,6 +43,9 @@
 [Bb]uild-*/
 cmake-build-*/
 
+# Saved personal inputs
+inputs.txt
+
 # CMake generated files
 CMakeFiles/
 CMakeCache.txt
